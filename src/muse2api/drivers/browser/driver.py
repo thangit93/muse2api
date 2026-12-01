@@ -54,6 +54,7 @@ from . import dom, html_markdown
 from .cdp import CDPError, CDPSession
 from .chromium import ChromiumProcess, find_chromium
 from .html_markdown import html_to_markdown
+from .imagesize import image_size
 
 log = logging.getLogger(__name__)
 
@@ -162,6 +163,11 @@ class Tab:
     stale: bool = False
     """Cookies were renewed; close this tab once it is idle."""
     closed: bool = False
+    net_images: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
+    """Image responses seen on the network since the prompt was sent (newest last)."""
+    net_before: set[str] = field(default_factory=set[str])
+    """Image URLs loaded before the prompt was sent (reference uploads, avatars)."""
+    net_recording: bool = False
 
     @property
     def has_state(self) -> bool:
@@ -389,7 +395,9 @@ class BrowserDriver(MuseDriver):
         await session.send("Emulation.setFocusEmulationEnabled", {"enabled": True})
         await session.send("Page.setWebLifecycleState", {"state": "active"})
         await self._set_cookies(session, account)
-        return Tab(account.id, context_id, target_id, session)
+        tab = Tab(account.id, context_id, target_id, session)
+        session.on("Network.responseReceived", lambda p: self._on_response(tab, p))
+        return tab
 
     async def _close_tab(self, tab: Tab) -> None:
         """Idempotent; marks the tab closed first so a cancelled close never leaves it
@@ -660,6 +668,8 @@ class BrowserDriver(MuseDriver):
         await self._new_thread(tab)
         base = await self._state(tab)
         await self._attach(tab, images)
+        tab.net_before = {e["url"] for e in tab.net_images} | tab.net_before
+        tab.net_images, tab.net_recording = [], True
         await self._send(tab, prompt)
         return base
 
@@ -1268,8 +1278,63 @@ class BrowserDriver(MuseDriver):
             out = [*out[: cls._MAX_IMAGE_CANDIDATES - 1], src]
         return out
 
+    _NET_IMAGE_MAX = 40
+    _NET_SKIP = ("/_next/static/", "favicon", "avatar", "/icons/", "/emoji")
+
+    def _on_response(self, tab: Tab, params: dict[str, Any]) -> None:
+        """Remember image responses: muse.ai fetches the generated image and shows it
+        as a ``blob:`` preview, so its real URL never appears in the DOM."""
+        resp = params.get("response") or {}
+        url, mime = str(resp.get("url") or ""), str(resp.get("mimeType") or "").lower()
+        if not url.startswith(("http://", "https://")) or not mime.startswith("image/") or "svg" in mime:
+            return
+        if any(s in url.lower() for s in self._NET_SKIP):
+            return
+        entry = {"id": params.get("requestId"), "url": url, "mime": mime}
+        if not tab.net_recording:
+            tab.net_before.add(url)
+            if len(tab.net_before) > 500:
+                tab.net_before.clear()
+            return
+        tab.net_images.append(entry)
+        del tab.net_images[: -self._NET_IMAGE_MAX]
+
+    async def _network_image(self, tab: Tab, ref_w: int, ref_h: int) -> MediaResult | None:
+        """Largest image loaded since the prompt, same aspect ratio as the preview
+        (``ref_w`` x ``ref_h``) and bigger than it; None if there is none."""
+        best: MediaResult | None = None
+        seen: list[str] = []
+        for e in reversed(tab.net_images):
+            if e["url"] in tab.net_before:
+                continue
+            try:
+                body = await tab.session.send("Network.getResponseBody", {"requestId": e["id"]})
+            except (CDPError, asyncio.TimeoutError) as exc:
+                seen.append(f"{e['url']} ({exc})")
+                continue
+            raw = body.get("body") or ""
+            data = base64.b64decode(raw) if body.get("base64Encoded") else raw.encode("latin-1", "replace")
+            size = image_size(data)
+            seen.append(f"{e['url']} {size[0]}x{size[1]}" if size else f"{e['url']} (unknown)")
+            if not size:
+                continue
+            w, h = size
+            if ref_w and ref_h and abs(w / h - ref_w / ref_h) > 0.03:
+                continue
+            if w * h <= max(ref_w * ref_h, (best.width or 0) * (best.height or 0) if best else 0):
+                continue
+            best = MediaResult(data=data, mime=e["mime"], kind="image", width=w, height=h)
+        log.info("image: network candidates %s", seen or "none")
+        return best
+
     async def _download(self, tab: Tab, att: dict[str, Any], kind: str) -> MediaResult:
+        tab.net_recording = False
         if kind == "image":
+            preview_w, preview_h = int(att.get("w") or 0), int(att.get("h") or 0)
+            net = await self._network_image(tab, preview_w, preview_h)
+            if net:
+                log.info("image: kept %sx%s from the network", net.width, net.height)
+                return net
             cands = self._image_candidates(att)
             if len(cands) > 1:
                 best: dict[str, Any] = await tab.session.evaluate(
