@@ -62,7 +62,7 @@ async def test_download_keeps_largest_image():
     big = base64.b64encode(b"BIG").decode()
     session = _Session({"ok": True, "url": FULL, "w": 1024, "h": 1820, "mime": "image/png", "b64": big},
                        {"ok": True, "b64": base64.b64encode(b"SMALL").decode()})
-    tab = SimpleNamespace(session=session, net_images=[], net_before=set())
+    tab = SimpleNamespace(session=session, net_images=[], net_before=set(), net_texts=[], net_frames=0)
     r = await _driver()._download(tab, {"src": PREVIEW, "cands": [PREVIEW]}, "image")  # type: ignore[arg-type]
     assert (r.data, r.width, r.height, r.mime) == (b"BIG", 1024, 1820, "image/png")
     assert len(session.scripts) == 1
@@ -71,7 +71,7 @@ async def test_download_keeps_largest_image():
 async def test_download_falls_back_to_preview():
     session = _Session({"ok": False, "tried": [{"u": FULL, "err": "HTTP 403"}]},
                        {"ok": True, "mime": "image/webp", "b64": base64.b64encode(b"SMALL").decode()})
-    tab = SimpleNamespace(session=session, net_images=[], net_before=set())
+    tab = SimpleNamespace(session=session, net_images=[], net_before=set(), net_texts=[], net_frames=0)
     r = await _driver()._download(tab, {"src": PREVIEW, "cands": [PREVIEW], "w": 498, "h": 885},  # type: ignore[arg-type]
                                   "image")
     assert (r.data, r.width) == (b"SMALL", 498)
@@ -133,8 +133,8 @@ async def test_download_takes_full_image_from_network():
     tab = Tab("acc", "ctx", "target", session)  # type: ignore[arg-type]
     driver = _driver()
     _response(driver, tab, "ref", "https://cdn.example/upload/ref.png")  # reference upload, before the prompt
-    tab.net_before = {e["url"] for e in tab.net_images} | tab.net_before
-    tab.net_images, tab.net_recording = [], True
+    assert tab.net_images == [] and "https://cdn.example/upload/ref.png" in tab.net_before
+    tab.net_recording = True
     _response(driver, tab, "ref2", "https://cdn.example/upload/ref.png")  # re-shown after send: still skipped
     _response(driver, tab, "full", "https://cdn.example/gen/full.png", "image/png")
     _response(driver, tab, "wide", "https://cdn.example/gen/banner.png", "image/png")  # other aspect ratio
@@ -152,4 +152,37 @@ async def test_network_image_ignored_when_not_larger():
     tab = Tab("acc", "ctx", "target", session, net_recording=True)  # type: ignore[arg-type]
     driver = _driver()
     _response(driver, tab, "small", "https://cdn.example/gen/thumb.png", "image/png")
-    assert await driver._network_image(tab, 498, 885) is None
+    assert await driver._network_image(tab, 498, 885) == (None, [])
+
+
+async def test_binary_fetch_is_measured_whatever_its_mime():
+    session = _NetSession({"bin": _png(1024, 1820)})
+    tab = Tab("acc", "ctx", "target", session, net_recording=True)  # type: ignore[arg-type]
+    driver = _driver()
+    driver._on_response(tab, {"requestId": "bin", "type": "Fetch",
+                              "response": {"url": "https://api.muse.ai/file/abc", "mimeType": "application/octet-stream"}})
+    driver._on_response(tab, {"requestId": "js", "type": "Script",
+                              "response": {"url": "https://muse.ai/app.js", "mimeType": "text/javascript"}})
+    best, _ = await driver._network_image(tab, 498, 885)
+    assert best is not None and (best.width, best.mime) == (1024, "image/png")
+    assert [e["id"] for e in tab.net_images] == ["bin"]
+
+
+class _TextSession(_NetSession):
+    async def send(self, method: str, params: dict[str, Any] | None = None, **_: Any) -> dict[str, Any]:
+        return {"body": self.bodies[(params or {})["requestId"]].decode(), "base64Encoded": False}
+
+
+async def test_json_and_websocket_payloads_give_candidates():
+    full = base64.b64encode(_png(1024, 1820) + b"\0" * 200).decode()
+    body = b'{"image":{"url":"https:\\/\\/cdn.muse.ai\\/gen\\/abc.webp?sig=1"},"thread":"https://muse.ai/thread/x"}'
+    session = _TextSession({"json": body})
+    tab = Tab("acc", "ctx", "target", session, net_recording=True)  # type: ignore[arg-type]
+    driver = _driver()
+    driver._on_response(tab, {"requestId": "json", "type": "Fetch",
+                              "response": {"url": "https://muse.ai/api/run", "mimeType": "application/json"}})
+    driver._on_ws_frame(tab, {"response": {"payloadData": '{"img":"data:image/png;base64,' + full + '"}'}})
+    driver._on_ws_frame(tab, {"response": {"payloadData": "ping"}})
+    best, urls = await driver._network_image(tab, 498, 885)
+    assert urls == ["https://cdn.muse.ai/gen/abc.webp?sig=1"]
+    assert best is not None and best.width == 1024 and tab.net_frames == 2
