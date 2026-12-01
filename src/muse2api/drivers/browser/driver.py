@@ -1231,7 +1231,57 @@ class BrowserDriver(MuseDriver):
         cands.sort(key=score, reverse=True)
         return cands[0] if cands and score(cands[0]) > 0 else None
 
+    # Query parameters a CDN uses to serve a resized/re-encoded variant. Dropping
+    # them is only a guess at the original, so the variant is just one more
+    # candidate: if the CDN rejects it (signed URL) it is skipped.
+    _RESIZE_PARAMS = ("stp", "width", "height", "w", "h", "size", "resize", "quality", "q", "format", "fm")
+    _MAX_IMAGE_CANDIDATES = 8
+
+    @classmethod
+    def _unresized(cls, url: str) -> str | None:
+        """``url`` without resize query parameters, or None if it has none."""
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.query:
+            return None
+        kept = [kv for kv in parts.query.split("&") if kv.split("=", 1)[0].lower() not in cls._RESIZE_PARAMS]
+        if len(kept) == len(parts.query.split("&")):
+            return None
+        return parts._replace(query="&".join(kept)).geturl()
+
+    @classmethod
+    def _image_candidates(cls, att: dict[str, Any]) -> list[str]:
+        """URLs to try for an image attachment, most likely full-size first.
+
+        ``att["src"]`` (the on-screen ``currentSrc``) is a ~498 px preview on
+        muse.ai, so it comes last and only wins if nothing larger loads.
+        """
+        raw = [str(u) for u in cast(list[Any], att.get("cands") or []) if u]
+        out: list[str] = []
+        for u in raw:
+            variant = cls._unresized(u)
+            for c in (variant, u):
+                if c and c not in out:
+                    out.append(c)
+        out = out[: cls._MAX_IMAGE_CANDIDATES]
+        src = str(att.get("src") or "")
+        if src and src not in out:  # the preview always stays as the last resort
+            out = [*out[: cls._MAX_IMAGE_CANDIDATES - 1], src]
+        return out
+
     async def _download(self, tab: Tab, att: dict[str, Any], kind: str) -> MediaResult:
+        if kind == "image":
+            cands = self._image_candidates(att)
+            if len(cands) > 1:
+                best: dict[str, Any] = await tab.session.evaluate(
+                    dom.fetch_largest_image(cands), await_promise=True, timeout=300) or {}
+                if best.get("ok"):
+                    log.info("image: kept %sx%s from %s (tried %s)", best.get("w"), best.get("h"),
+                             best.get("url"), best.get("tried"))
+                    return MediaResult(data=base64.b64decode(best["b64"]),
+                                       mime=best.get("mime") or "image/png", kind="image",
+                                       width=best.get("w") or None, height=best.get("h") or None)
+                log.warning("image: no candidate loaded (%s); falling back to the preview",
+                            best.get("tried") or best.get("err"))
         res: dict[str, Any] = await tab.session.evaluate(dom.fetch_as_base64(att["src"]),
                                                          await_promise=True, timeout=300)
         if not (res or {}).get("ok"):

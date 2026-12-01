@@ -61,8 +61,39 @@ FRESH_THREAD = f"""(() => {{
          && document.querySelectorAll({q(AGENT_BUBBLE)}).length === 0;
 }})()"""
 
+# Every URL an image attachment may be served from. ``currentSrc`` is the variant
+# the browser picked for the on-screen size (muse.ai shows ~498 px wide previews),
+# so also collect the plain ``src``, every ``srcset`` candidate (img and <picture>
+# sources, largest descriptor first), links inside the attachment (download /
+# open-original) and data-* attributes holding a URL. The driver fetches them and
+# keeps the largest image.
+_IMAGE_CANDIDATES_JS = """const imageCandidates = (root, img) => {
+    const out = [];
+    const push = u => { if (u && !u.startsWith('javascript:') && !out.includes(u)) out.push(u); };
+    const abs = u => { try { return new URL(u, location.href).href; } catch (e) { return ''; } };
+    const fromSrcset = ss => (ss || '').split(/,\\s+/).map(part => {
+      const [u, d] = part.trim().split(/\\s+/);
+      const n = parseFloat(d || '1');
+      return { u: abs(u), n: isNaN(n) ? 1 : n };
+    }).filter(c => c.u).sort((a, b) => b.n - a.n).map(c => c.u);
+    fromSrcset(img.getAttribute('srcset')).forEach(push);
+    const pic = img.closest('picture');
+    if (pic) pic.querySelectorAll('source[srcset]').forEach(s => fromSrcset(s.getAttribute('srcset')).forEach(push));
+    root.querySelectorAll('a[href]').forEach(a => push(a.href));
+    for (const el of [img, root]) {
+      for (const at of el.getAttributeNames()) {
+        const val = el.getAttribute(at) || '';
+        if (at.startsWith('data-') && /^(https?:|blob:|\\/)/.test(val)) push(abs(val));
+      }
+    }
+    push(img.src);
+    push(img.currentSrc);
+    return out;
+  };"""
+
 # Snapshot of the conversation used to detect new output after sending.
 CHAT_STATE = f"""(() => {{
+  {_IMAGE_CANDIDATES_JS}
   const scrollers = [...document.querySelectorAll('*')].filter(e => {{
     const s = getComputedStyle(e);
     return (s.overflowY === 'auto' || s.overflowY === 'scroll') && e.scrollHeight > e.clientHeight + 50;
@@ -78,6 +109,7 @@ CHAT_STATE = f"""(() => {{
       tid: a.getAttribute('data-testid') || '',
       kind: v ? 'video' : (i ? 'image' : 'unknown'),
       src: m ? (m.currentSrc || m.src || '') : '',
+      cands: i && !v ? imageCandidates(a, i) : [],
       w: m ? (m.videoWidth || m.naturalWidth || 0) : 0,
       h: m ? (m.videoHeight || m.naturalHeight || 0) : 0,
     }};
@@ -166,6 +198,36 @@ def attach_file(b64: str, mime: str, filename: str) -> str:
     input.dispatchEvent(new Event('change', {{ bubbles: true }}));
     return {{ ok: true }};
   }} catch (e) {{ return {{ ok: false, err: String(e) }}; }}
+}})()"""
+
+
+def fetch_largest_image(urls: list[str]) -> str:
+    """Fetch each candidate URL in the page and return the decodable image with the most pixels.
+
+    Candidates that fail to load or are not images (an HTML download page, a 403
+    from an unsigned CDN variant) are skipped; ``tried`` lists what happened to each.
+    """
+    return f"""(async () => {{
+  const urls = {json.dumps(urls)};
+  let best = null;
+  const tried = [];
+  for (const u of urls) {{
+    try {{
+      const r = await fetch(u);
+      if (!r.ok) {{ tried.push({{ u, err: 'HTTP ' + r.status }}); continue; }}
+      const b = await r.blob();
+      const bmp = await createImageBitmap(b);
+      const w = bmp.width, h = bmp.height;
+      bmp.close();
+      tried.push({{ u, w, h }});
+      if (!best || w * h > best.w * best.h) best = {{ u, b, w, h }};
+    }} catch (e) {{ tried.push({{ u, err: String(e) }}); }}
+  }}
+  if (!best) return {{ ok: false, err: 'no candidate loaded as an image', tried }};
+  const buf = new Uint8Array(await best.b.arrayBuffer());
+  let s = '';
+  for (let i = 0; i < buf.length; i += 0x8000) s += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
+  return {{ ok: true, url: best.u, w: best.w, h: best.h, mime: best.b.type || '', b64: btoa(s), tried }};
 }})()"""
 
 
